@@ -5,12 +5,14 @@ import { net } from 'electron'
 import * as z from 'zod'
 
 import { OAuthServiceError } from '../../errors'
+import { DeviceCodeOAuthClient } from '../DeviceCodeOAuthClient'
 import { PkceOAuthClient } from '../PkceOAuthClient'
 import type { OAuthRuntimeProviderContext, OAuthRuntimeProviderDefinition } from '../types'
 
 const GROK_CONFIG = {
   CLIENT_ID: 'b1a00492-073a-47ea-816f-4c329264a828',
   DISCOVERY_URL: 'https://auth.x.ai/.well-known/openid-configuration',
+  DEVICE_AUTHORIZATION_URL: 'https://auth.x.ai/oauth2/device/code',
   REDIRECT_URI: 'http://127.0.0.1:56121/callback',
   CALLBACK_HOST: '127.0.0.1',
   CALLBACK_PORT: 56121,
@@ -20,7 +22,8 @@ const GROK_CONFIG = {
 
 const DiscoverySchema = z.object({
   authorization_endpoint: z.string(),
-  token_endpoint: z.string()
+  token_endpoint: z.string(),
+  device_authorization_endpoint: z.string().optional()
 })
 
 type Discovery = z.infer<typeof DiscoverySchema>
@@ -47,7 +50,10 @@ async function discoverGrok(signal?: AbortSignal): Promise<Discovery> {
   const data = DiscoverySchema.parse(await response.json())
   grokDiscoveryCache = {
     authorization_endpoint: assertXaiEndpoint(data.authorization_endpoint),
-    token_endpoint: assertXaiEndpoint(data.token_endpoint)
+    token_endpoint: assertXaiEndpoint(data.token_endpoint),
+    ...(data.device_authorization_endpoint
+      ? { device_authorization_endpoint: assertXaiEndpoint(data.device_authorization_endpoint) }
+      : {})
   }
   return grokDiscoveryCache
 }
@@ -76,6 +82,19 @@ export const grokOAuthProvider = {
       redirectUri: GROK_CONFIG.REDIRECT_URI,
       scope: GROK_CONFIG.SCOPE,
       extraAuthParams: { nonce }
+    })
+  },
+  createDeviceClient: async (context?: OAuthRuntimeProviderContext) => {
+    const discovery = await discoverGrok(context?.signal)
+    const deviceAuthorizationUrl = discovery.device_authorization_endpoint
+      ? discovery.device_authorization_endpoint
+      : assertXaiEndpoint(GROK_CONFIG.DEVICE_AUTHORIZATION_URL)
+    return new DeviceCodeOAuthClient({
+      clientId: GROK_CONFIG.CLIENT_ID,
+      deviceAuthorizationUrl,
+      tokenUrl: discovery.token_endpoint,
+      scope: GROK_CONFIG.SCOPE,
+      extraDeviceParams: { referrer: 'grok-build' }
     })
   }
 } satisfies OAuthRuntimeProviderDefinition

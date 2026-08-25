@@ -3,18 +3,19 @@ import { toast } from '@renderer/services/toast'
 import { IpcError } from '@shared/ipc/errors/IpcError'
 import { oauthErrorCodes } from '@shared/ipc/errors/oauth'
 import { MockUseDataApiUtils, mockUseInvalidateCache } from '@test-mocks/renderer/useDataApi'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import LoginOauthPanel from '../LoginOauthPanel'
 
-const { requestMock, tMock, invalidateProviderCacheMock, providerPatchMock } = vi.hoisted(() => ({
+const { requestMock, tMock, invalidateProviderCacheMock, providerPatchMock, useIpcOnMock } = vi.hoisted(() => ({
   requestMock: vi.fn(),
   tMock: (key: string) => key,
   invalidateProviderCacheMock: vi.fn().mockResolvedValue(undefined),
-  providerPatchMock: vi.fn().mockResolvedValue(undefined)
+  providerPatchMock: vi.fn().mockResolvedValue(undefined),
+  useIpcOnMock: vi.fn()
 }))
 
 const PROVIDER_CACHE_PATHS = ['/providers', '/providers/codex', '/providers/codex/*']
@@ -26,7 +27,8 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: tMock })
 }))
 vi.mock('@renderer/ipc', () => ({
-  ipcApi: { request: (...args: unknown[]) => requestMock(...args) }
+  ipcApi: { request: (...args: unknown[]) => requestMock(...args) },
+  useIpcOn: (event: string, handler: (payload: unknown) => void) => useIpcOnMock(event, handler)
 }))
 vi.mock('@cherrystudio/ui', () => ({
   Button: ({ children, onClick, disabled }: { children: ReactNode; onClick?: () => void; disabled?: boolean }) => (
@@ -216,5 +218,54 @@ describe('LoginOauthPanel', () => {
     await user.click(retryButton)
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith('settings.provider.codex.sign_in_success'))
     expect(signInAttempt).toBe(2)
+  })
+
+  it('shows the matching device user code, copies it, and reopens the verification page', async () => {
+    let onDeviceCode: ((payload: { providerId: string; userCode: string; verificationUri: string }) => void) | undefined
+    useIpcOnMock.mockImplementation((event: string, handler: (payload: unknown) => void) => {
+      if (event === 'oauth.sign_in.device_code') {
+        onDeviceCode = handler as typeof onDeviceCode
+      }
+    })
+    requestMock.mockImplementation((channel: string) => {
+      if (channel === 'oauth.has_token') return Promise.resolve(false)
+      if (channel === 'oauth.sign_in.attach') return Promise.resolve({ status: 'not-found' })
+      if (channel === 'oauth.sign_in') return new Promise(() => {})
+      throw new Error(`unexpected channel: ${channel}`)
+    })
+    const user = userEvent.setup()
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+
+    render(<LoginOauthPanel providerId="grok" i18nNs="grok_cli" />)
+    await user.click(await screen.findByRole('button', { name: 'settings.provider.grok_cli.sign_in_button' }))
+
+    act(() => {
+      onDeviceCode?.({
+        providerId: 'codex',
+        userCode: 'OTHER-CODE',
+        verificationUri: 'https://example.test/other'
+      })
+    })
+    expect(screen.queryByText('OTHER-CODE')).not.toBeInTheDocument()
+
+    act(() => {
+      onDeviceCode?.({
+        providerId: 'grok',
+        userCode: 'ABCD-EFGH',
+        verificationUri: 'https://auth.x.ai/device?user_code=ABCD-EFGH'
+      })
+    })
+    expect(await screen.findByText('ABCD-EFGH')).toBeInTheDocument()
+    expect(screen.getByText('settings.provider.oauth.device_code.instruction')).toBeInTheDocument()
+    expect(screen.getByText('settings.provider.oauth.device_code.phishing_warning')).toBeInTheDocument()
+
+    await user.click(screen.getByText('settings.provider.oauth.device_code.copy'))
+    expect(writeText).toHaveBeenCalledWith('ABCD-EFGH')
+    expect(toast.success).toHaveBeenCalledWith('common.copied')
+
+    await user.click(screen.getByRole('button', { name: 'settings.provider.oauth.device_code.reopen' }))
+    expect(open).toHaveBeenCalledWith('https://auth.x.ai/device?user_code=ABCD-EFGH', '_blank', 'noopener,noreferrer')
+    open.mockRestore()
   })
 })

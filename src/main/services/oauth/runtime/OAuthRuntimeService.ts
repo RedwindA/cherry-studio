@@ -1,3 +1,4 @@
+import { application } from '@application'
 import { providerService } from '@data/services/ProviderService'
 import { loggerService } from '@logger'
 import { BaseService, Injectable, Phase, ServicePhase } from '@main/core/lifecycle'
@@ -6,6 +7,7 @@ import { shell } from 'electron'
 
 import { describeOAuthError, OAuthServiceError, OAuthSignInCancelledError, OAuthTransientError } from '../errors'
 import { DeepLinkCallbackTransport } from './DeepLinkCallbackTransport'
+import { type DeviceCodeOAuthClient, DeviceFlowUnsupportedError } from './DeviceCodeOAuthClient'
 import { LoopbackCallbackTransport } from './LoopbackCallbackTransport'
 import { ProviderAuthConfigOAuthTokenStore } from './OAuthTokenStore'
 import { OAuthHttpError } from './PkceOAuthClient'
@@ -29,11 +31,15 @@ const TOKEN_EXPIRY_BUFFER_MS = 60 * 1000
  */
 type RefreshResult = { status: 'ok'; accessToken: string } | { status: 'terminal' } | { status: 'retriable' }
 
+type DeviceCodeDisplay = { userCode: string; verificationUri: string }
+
 type ActiveSignIn = {
   operation: {
     controller: AbortController
-    phase: 'discovery' | 'callback' | 'exchange' | 'persist'
+    phase: 'discovery' | 'device-poll' | 'callback' | 'exchange' | 'persist'
     requestIds: Set<string>
+    deviceCode?: DeviceCodeDisplay
+    acquiredLoopback?: LoopbackCallbackTransport
   }
   promise: Promise<OAuthAccount>
 }
@@ -101,7 +107,15 @@ export class OAuthRuntimeService extends BaseService {
   }
 
   private isSignInCancellable(phase: ActiveSignIn['operation']['phase']): boolean {
-    return phase === 'discovery' || phase === 'callback'
+    return phase === 'discovery' || phase === 'callback' || phase === 'device-poll'
+  }
+
+  private broadcastDeviceCode(providerId: string, deviceCode: DeviceCodeDisplay): void {
+    application.get('IpcApiService').broadcast('oauth.sign_in.device_code', {
+      providerId,
+      userCode: deviceCode.userCode,
+      verificationUri: deviceCode.verificationUri
+    })
   }
 
   private getDefinition(providerId: string): OAuthRuntimeProviderDefinition {
@@ -162,38 +176,105 @@ export class OAuthRuntimeService extends BaseService {
     )
   }
 
-  private runSignIn = async (
+  private persistSignInTokens = async (
+    definition: OAuthRuntimeProviderDefinition,
+    tokenData: { access_token: string; refresh_token?: string; expires_in?: number },
+    operation: ActiveSignIn['operation']
+  ): Promise<OAuthAccount> => {
+    if (this.stopping) {
+      throw new OAuthServiceError(`${definition.providerId} sign-in stopped before tokens were persisted`)
+    }
+    // Persist the freshly minted tokens before any side effect: the auth code
+    // / device code is now spent, so a failing post-persist hook must not
+    // discard a valid token and force a full re-auth.
+    operation.phase = 'persist'
+    await this.persistTokens(definition, tokenData)
+    await definition.afterPersistTokens?.(tokenData, {})
+    providerService.update(definition.providerId, { isEnabled: true })
+    this.logger.info(`${definition.providerId} sign-in succeeded`)
+    return this.getAccount(definition.providerId)
+  }
+
+  private runDeviceCodeSignIn = async (
+    definition: OAuthRuntimeProviderDefinition,
+    createDeviceClient: (
+      context?: OAuthRuntimeProviderContext
+    ) => DeviceCodeOAuthClient | Promise<DeviceCodeOAuthClient>,
+    operation: ActiveSignIn['operation'],
+    signal: AbortSignal
+  ): Promise<OAuthAccount> => {
+    const deviceClient = await createDeviceClient({ signal })
+    if (operation.controller.signal.aborted) {
+      throw new OAuthSignInCancelledError(definition.providerId)
+    }
+    const device = await deviceClient.requestDeviceCode(signal)
+    if (operation.controller.signal.aborted) {
+      throw new OAuthSignInCancelledError(definition.providerId)
+    }
+
+    operation.phase = 'device-poll'
+    operation.deviceCode = { userCode: device.userCode, verificationUri: device.verificationUriComplete }
+    this.broadcastDeviceCode(definition.providerId, operation.deviceCode)
+    await shell.openExternal(device.verificationUriComplete)
+
+    const tokenData = await deviceClient.pollToken(device.deviceCode, signal)
+    operation.phase = 'exchange'
+    return this.persistSignInTokens(definition, tokenData, operation)
+  }
+
+  private runLoopbackSignIn = async (
     definition: OAuthRuntimeProviderDefinition,
     transport: LoopbackCallbackTransport,
+    operation: ActiveSignIn['operation'],
+    signal: AbortSignal
+  ): Promise<OAuthAccount> => {
+    const client = await definition.createClient({ signal })
+    if (operation.controller.signal.aborted) {
+      throw new OAuthSignInCancelledError(definition.providerId)
+    }
+    const { authUrl, state, codeVerifier } = client.createAuthorizationRequest()
+
+    operation.phase = 'callback'
+    const codePromise = transport.waitForAuthorizationCode(state, signal)
+    await shell.openExternal(authUrl)
+    const code = await codePromise
+
+    operation.phase = 'exchange'
+    const tokenData = await client.exchangeCode(code, codeVerifier)
+    return this.persistSignInTokens(definition, tokenData, operation)
+  }
+
+  private acquireLoopback(definition: OAuthRuntimeProviderDefinition): LoopbackCallbackTransport {
+    const transport = this.getLoopbackTransport(definition)
+    if (!transport.tryAcquire()) {
+      throw new OAuthServiceError(`A ${definition.providerId} sign-in is already in progress`)
+    }
+    return transport
+  }
+
+  private runSignIn = async (
+    definition: OAuthRuntimeProviderDefinition,
+    transport: LoopbackCallbackTransport | undefined,
     operation: ActiveSignIn['operation']
   ): Promise<OAuthAccount> => {
     const signal = AbortSignal.any([operation.controller.signal, AbortSignal.timeout(SIGN_IN_TIMEOUT_MS)])
     try {
-      const client = await definition.createClient({ signal })
-      if (operation.controller.signal.aborted) {
-        throw new OAuthSignInCancelledError(definition.providerId)
+      if (definition.createDeviceClient) {
+        try {
+          return await this.runDeviceCodeSignIn(definition, definition.createDeviceClient, operation, signal)
+        } catch (error) {
+          if (!(error instanceof DeviceFlowUnsupportedError) || operation.phase !== 'discovery') {
+            throw error
+          }
+          this.logger.info(
+            `${definition.providerId} device authorization grant unavailable, falling back to loopback PKCE`
+          )
+        }
       }
-      const { authUrl, state, codeVerifier } = client.createAuthorizationRequest()
 
-      operation.phase = 'callback'
-      const codePromise = transport.waitForAuthorizationCode(state, signal)
-      await shell.openExternal(authUrl)
-      const code = await codePromise
-
-      operation.phase = 'exchange'
-      const tokenData = await client.exchangeCode(code, codeVerifier)
-      if (this.stopping) {
-        throw new OAuthServiceError(`${definition.providerId} sign-in stopped before tokens were persisted`)
-      }
-      // Persist the freshly minted tokens before any side effect: the auth code
-      // is now spent, so a failing post-persist hook must not discard a valid
-      // token and force a full re-auth.
-      operation.phase = 'persist'
-      await this.persistTokens(definition, tokenData)
-      await definition.afterPersistTokens?.(tokenData, {})
-      providerService.update(definition.providerId, { isEnabled: true })
-      this.logger.info(`${definition.providerId} sign-in succeeded`)
-      return this.getAccount(definition.providerId)
+      const loopback = transport ?? this.acquireLoopback(definition)
+      if (!transport) operation.acquiredLoopback = loopback
+      return await this.runLoopbackSignIn(definition, loopback, operation, signal)
     } catch (error) {
       if (this.isSignInCancellable(operation.phase) && operation.controller.signal.aborted) {
         this.logger.info(`${definition.providerId} sign-in cancelled`)
@@ -219,12 +300,11 @@ export class OAuthRuntimeService extends BaseService {
 
     try {
       const definition = this.getDefinition(providerId)
-      const transport = this.getLoopbackTransport(definition)
-      // Reserve synchronously before the first await — a check-then-await guard
-      // lets a double-click start a second flow that kills the first.
-      if (!transport.tryAcquire()) {
-        throw new OAuthServiceError(`A ${providerId} sign-in is already in progress`)
-      }
+      // Device-code providers skip the loopback bind until a 404 fallback; the
+      // activeSignIns map is the mutex. Loopback-only providers still reserve
+      // the transport synchronously before the first await so a double-click
+      // cannot bind the same port and kill the first flow.
+      const transport = definition.createDeviceClient ? undefined : this.acquireLoopback(definition)
 
       const operation: ActiveSignIn['operation'] = {
         controller: new AbortController(),
@@ -236,7 +316,7 @@ export class OAuthRuntimeService extends BaseService {
         promise: this.runSignIn(definition, transport, operation).finally(() => {
           if (this.activeSignIns.get(providerId) !== activeSignIn) return
           this.activeSignIns.delete(providerId)
-          transport.close()
+          ;(transport ?? operation.acquiredLoopback)?.close()
         })
       }
       this.activeSignIns.set(providerId, activeSignIn)
@@ -254,6 +334,9 @@ export class OAuthRuntimeService extends BaseService {
     const activeSignIn = this.activeSignIns.get(providerId)
     if (!activeSignIn) return { status: 'not-found' }
     activeSignIn.operation.requestIds.add(requestId)
+    if (activeSignIn.operation.deviceCode) {
+      this.broadcastDeviceCode(providerId, activeSignIn.operation.deviceCode)
+    }
     return { status: 'completed', account: await activeSignIn.promise }
   }
 

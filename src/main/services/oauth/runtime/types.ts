@@ -1,3 +1,4 @@
+import type { DeviceCodeOAuthClient } from './DeviceCodeOAuthClient'
 import type { PkceOAuthClient } from './PkceOAuthClient'
 
 export interface OAuthAccount {
@@ -92,6 +93,12 @@ export interface OAuthRuntimeProviderDefinition {
     | { type: 'loopback'; config: LoopbackCallbackConfig }
     | { type: 'deep-link'; config: DeepLinkCallbackConfig }
   createClient(context?: OAuthRuntimeProviderContext): PkceOAuthClient | Promise<PkceOAuthClient>
+  /**
+   * Optional RFC 8628 device-code client. When present, sign-in tries the
+   * device grant first and falls back to the loopback PKCE transport if the
+   * device endpoint returns 404 (server-side switch).
+   */
+  createDeviceClient?(context?: OAuthRuntimeProviderContext): DeviceCodeOAuthClient | Promise<DeviceCodeOAuthClient>
   extractAccountId?(accessToken: string): string | null
   /**
    * Post-exchange side effect, run *after* the tokens are persisted so a failure

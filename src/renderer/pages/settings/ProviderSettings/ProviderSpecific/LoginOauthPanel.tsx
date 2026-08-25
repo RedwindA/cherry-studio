@@ -1,12 +1,12 @@
 import { Button } from '@cherrystudio/ui'
 import { useInvalidateCache } from '@data/hooks/useDataApi'
 import { loggerService } from '@logger'
-import { ipcApi } from '@renderer/ipc'
+import { ipcApi, useIpcOn } from '@renderer/ipc'
 import { popup } from '@renderer/services/popup'
 import { toast } from '@renderer/services/toast'
 import { IpcError } from '@shared/ipc/errors/IpcError'
 import { oauthErrorCodes } from '@shared/ipc/errors/oauth'
-import { CheckCircle2, CircleAlert, LogIn, RefreshCw } from 'lucide-react'
+import { CheckCircle2, CircleAlert, Copy, LogIn, RefreshCw } from 'lucide-react'
 import type { FC } from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -38,6 +38,7 @@ const LoginOauthPanel: FC<LoginOauthPanelProps> = ({ providerId, i18nNs, showAcc
   const [signingIn, setSigningIn] = useState(false)
   const [cancellingSignIn, setCancellingSignIn] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
+  const [deviceCode, setDeviceCode] = useState<{ userCode: string; verificationUri: string } | null>(null)
   const mountedRef = useRef(false)
   const signInRequestRef = useRef<Promise<void> | null>(null)
   const signInRequestIdRef = useRef<string | null>(null)
@@ -48,6 +49,15 @@ const LoginOauthPanel: FC<LoginOauthPanelProps> = ({ providerId, i18nNs, showAcc
       mountedRef.current = false
     }
   }, [])
+
+  useEffect(() => {
+    if (!signingIn) setDeviceCode(null)
+  }, [signingIn])
+
+  useIpcOn('oauth.sign_in.device_code', (payload) => {
+    if (payload.providerId !== providerId) return
+    setDeviceCode({ userCode: payload.userCode, verificationUri: payload.verificationUri })
+  })
 
   const refreshProviderData = useCallback(
     () => invalidateCache(['/providers', `/providers/${providerId}`, `/providers/${providerId}/*`]),
@@ -166,6 +176,22 @@ const LoginOauthPanel: FC<LoginOauthPanelProps> = ({ providerId, i18nNs, showAcc
     }
   }, [ns, providerId, t])
 
+  const handleCopyDeviceCode = useCallback(async () => {
+    if (!deviceCode) return
+    try {
+      await navigator.clipboard.writeText(deviceCode.userCode)
+      toast.success(t('common.copied'))
+    } catch (error) {
+      logger.error('Failed to copy device code', error as Error)
+      toast.error(t('common.copy_failed'))
+    }
+  }, [deviceCode, t])
+
+  const handleReopenVerification = useCallback(() => {
+    if (!deviceCode) return
+    window.open(deviceCode.verificationUri, '_blank', 'noopener,noreferrer')
+  }, [deviceCode])
+
   const handleLogout = useCallback(async () => {
     const confirmed = await popup.confirm({
       title: t('settings.provider.oauth.logout'),
@@ -222,6 +248,29 @@ const LoginOauthPanel: FC<LoginOauthPanelProps> = ({ providerId, i18nNs, showAcc
               <div className="mt-1 text-xs">{t(`${ns}.description_detail`)}</div>
             </div>
           </div>
+          {signingIn && deviceCode ? (
+            <div className="flex flex-col gap-2">
+              <div className="text-sm">{t('settings.provider.oauth.device_code.instruction')}</div>
+              <div className="flex items-center gap-2">
+                <code className="min-w-0 flex-1 select-all font-mono font-semibold text-xl tracking-[0.2em]">
+                  {deviceCode.userCode}
+                </code>
+                <Button type="button" variant="outline" size="sm" onClick={() => void handleCopyDeviceCode()}>
+                  <Copy className="size-4" aria-hidden />
+                  {t('settings.provider.oauth.device_code.copy')}
+                </Button>
+              </div>
+              <div className="text-xs">{t('settings.provider.oauth.device_code.phishing_warning')}</div>
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="h-auto justify-start px-0"
+                onClick={handleReopenVerification}>
+                {t('settings.provider.oauth.device_code.reopen')}
+              </Button>
+            </div>
+          ) : null}
           <div className="flex items-center gap-2">
             <Button disabled={signingIn} onClick={() => void startSignIn()}>
               {signingIn ? <RefreshCw className="size-4 animate-spin" /> : <LogIn className="size-4" />}

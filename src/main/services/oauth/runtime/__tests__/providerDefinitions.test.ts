@@ -78,4 +78,35 @@ describe('Grok OIDC discovery host-pinning', () => {
     await oauthProviderDefinitions[GROK_CLI_PROVIDER_ID].createClient()
     expect(net.fetch).toHaveBeenCalledTimes(1)
   })
+
+  it('createDeviceClient posts to the hardcoded device endpoint with referrer=grok-build', async () => {
+    vi.mocked(net.fetch).mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.includes('openid-configuration')) {
+        return discoveryResponse('https://auth.x.ai/oauth2/auth', 'https://auth.x.ai/oauth2/token')
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          device_code: 'dev-1',
+          user_code: 'ABCD-EFGH',
+          verification_uri: 'https://auth.x.ai/device',
+          expires_in: 600,
+          interval: 5
+        })
+      } as unknown as Response
+    })
+
+    const client = await oauthProviderDefinitions[GROK_CLI_PROVIDER_ID].createDeviceClient()
+    const device = await client.requestDeviceCode()
+    expect(device.userCode).toBe('ABCD-EFGH')
+
+    const [calledUrl, init] = vi.mocked(net.fetch).mock.calls.at(-1) ?? []
+    expect(String(calledUrl)).toBe('https://auth.x.ai/oauth2/device/code')
+    expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toMatchObject({
+      client_id: 'b1a00492-073a-47ea-816f-4c329264a828',
+      referrer: 'grok-build'
+    })
+  })
 })

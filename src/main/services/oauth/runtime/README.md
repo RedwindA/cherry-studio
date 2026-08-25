@@ -6,11 +6,13 @@ or before wiring a new OAuth consumer through it.
 
 ## Scope & boundary
 
-This runtime drives the PKCE authorization-code flow for providers whose
-credential the app itself holds and refreshes: **Codex, Grok CLI, CherryIN**. It
-owns the flow (authorize → callback → token exchange → persist → refresh) plus
-the provider's enablement: a successful sign-in flips the provider `isEnabled`
-on, and logout flips it off (and resets `authConfig` to `api-key`).
+This runtime drives OAuth for providers whose credential the app itself holds
+and refreshes: **Codex, Grok CLI, CherryIN**. The default path is PKCE
+authorization-code (authorize → callback → token exchange → persist → refresh).
+Grok CLI additionally tries RFC 8628 device authorization first (user_code shown
+in the settings panel) and falls back to loopback PKCE when the device endpoint
+returns 404. A successful sign-in flips the provider `isEnabled` on, and logout
+flips it off (and resets `authConfig` to `api-key`).
 
 It is **provider-scoped**, not a general OAuth system. The hard coupling is to
 the *provider* row in SQLite: tokens persist into that row's `authConfig`
@@ -69,6 +71,8 @@ fields and hooks:
   client urls, `scope`, `clearDisablesProvider`, `extraAuthParams`.
 - `createClient(context)` — build the `PkceOAuthClient`. Async when the provider
   needs OIDC discovery first (Grok). Host-pin discovered endpoints.
+- `createDeviceClient(context)` — optional RFC 8628 client (Grok). Sign-in tries
+  this first; a 404 `DeviceFlowUnsupportedError` falls back to loopback PKCE.
 - `extractAccountId(accessToken)` — pull an account id out of the token (Codex's
   JWT claim). Omit if the provider has no account concept.
 - `afterPersistTokens(tokenData, context)` — post-exchange side effect, run

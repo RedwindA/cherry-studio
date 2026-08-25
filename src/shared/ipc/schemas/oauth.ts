@@ -15,6 +15,9 @@ import { defineRoute } from '../define'
  * Two flow shapes share this surface: a loopback callback (Codex, Grok CLI,
  * via `sign_in`) and a deep-link callback (CherryIN, via `start_deep_link_flow`
  * whose outcome arrives out-of-band on the `oauth.deep_link_result` event).
+ * Grok CLI prefers RFC 8628 device authorization and broadcasts
+ * `oauth.sign_in.device_code` (user_code only) while polling; a 404 on the
+ * device endpoint falls back to the loopback PKCE path.
  *
  * `sign_in`/`get_account` return the account superset (just the account id);
  * providers without an account concept resolve `{ accountId: null }`.
@@ -63,4 +66,10 @@ export const oauthRequestSchemas = {
  */
 export type OAuthEventSchemas = {
   'oauth.deep_link_result': { state: string; apiKeys: string } | { state: string; error: string }
+  /**
+   * Main → all windows: the RFC 8628 user code to display while a device-code
+   * sign-in is polling. `userCode` is meant to be shown; the access token never
+   * crosses this boundary.
+   */
+  'oauth.sign_in.device_code': { providerId: string; userCode: string; verificationUri: string }
 }

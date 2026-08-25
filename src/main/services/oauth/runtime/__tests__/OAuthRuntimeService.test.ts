@@ -12,11 +12,19 @@ const h = vi.hoisted(() => {
   const createClientMock = vi.fn<
     (context?: { signal?: AbortSignal }) => typeof clientMock | Promise<typeof clientMock>
   >(() => clientMock)
+  const deviceClientMock = {
+    requestDeviceCode: vi.fn(),
+    pollToken: vi.fn()
+  }
+  const createDeviceClientMock = vi.fn(() => deviceClientMock)
   return {
     providerStore,
     refreshMock,
     afterPersistMock,
     createClientMock,
+    deviceClientMock,
+    createDeviceClientMock,
+    ipcApiServiceMock: { broadcast: vi.fn(), send: vi.fn(), broadcastToType: vi.fn() },
     // One controllable fake OAuth client shared by every provider definition.
     clientMock,
     transportMock: {
@@ -55,7 +63,14 @@ vi.mock('@main/core/lifecycle', () => ({
   Phase: { WhenReady: 'whenReady' }
 }))
 vi.mock('electron', () => ({ shell: { openExternal: vi.fn() }, net: { fetch: vi.fn() } }))
-vi.mock('@application', () => ({ application: { get: vi.fn() } }))
+vi.mock('@application', () => ({
+  application: {
+    get: vi.fn((name: string) => {
+      if (name === 'IpcApiService') return h.ipcApiServiceMock
+      return undefined
+    })
+  }
+}))
 vi.mock('../LoopbackCallbackTransport', () => ({ LoopbackCallbackTransport: vi.fn(() => h.transportMock) }))
 vi.mock('../DeepLinkCallbackTransport', () => ({ DeepLinkCallbackTransport: vi.fn(() => h.deepLinkTransportMock) }))
 
@@ -80,11 +95,24 @@ vi.mock('../providerDefinitions', () => ({
       transport: { type: 'deep-link', config: { redirectUri: 'app://cb' } },
       createClient: () => h.clientMock,
       afterPersistTokens: (tokenData: unknown, context: unknown) => h.afterPersistMock(tokenData, context)
+    },
+    grok: {
+      providerId: 'grok',
+      clientId: 'grok-client',
+      clearDisablesProvider: true,
+      transport: {
+        type: 'loopback',
+        config: { hosts: ['127.0.0.1'], port: 0, path: '/cb', redirectUri: 'http://127.0.0.1/cb' }
+      },
+      createClient: (context?: { signal?: AbortSignal }) => h.createClientMock(context),
+      createDeviceClient: () => h.createDeviceClientMock(),
+      extractAccountId: () => null
     }
   }
 }))
 
 import { OAuthServiceError, OAuthSignInCancelledError, OAuthTransientError } from '../../errors'
+import { DeviceFlowUnsupportedError } from '../DeviceCodeOAuthClient'
 import { OAuthRuntimeService } from '../OAuthRuntimeService'
 import { OAuthHttpError } from '../PkceOAuthClient'
 
@@ -114,6 +142,10 @@ describe('OAuthRuntimeService', () => {
     h.refreshMock.mockReset()
     h.afterPersistMock.mockReset()
     h.createClientMock.mockReset().mockReturnValue(h.clientMock)
+    h.createDeviceClientMock.mockReset().mockReturnValue(h.deviceClientMock)
+    h.deviceClientMock.requestDeviceCode.mockReset()
+    h.deviceClientMock.pollToken.mockReset()
+    h.ipcApiServiceMock.broadcast.mockReset()
     h.transportMock.tryAcquire.mockReset().mockReturnValue(true)
     h.transportMock.waitForAuthorizationCode.mockReset().mockResolvedValue('auth-code')
     h.transportMock.close.mockReset()
@@ -594,5 +626,96 @@ describe('OAuthRuntimeService', () => {
 
     expect(h.providerStore.get('cherryin')?.authConfig).toMatchObject({ accessToken: 'at' })
     expect(h.deepLinkTransportMock.sendConsumedResult).toHaveBeenCalledWith('st', 'win-1', { error: 'key fetch 503' })
+  })
+
+  const DEVICE_AUTH = {
+    deviceCode: 'dev-1',
+    userCode: 'ABCD-EFGH',
+    verificationUri: 'https://auth.x.ai/device',
+    verificationUriComplete: 'https://auth.x.ai/device?user_code=ABCD-EFGH',
+    expiresIn: 600,
+    interval: 5
+  }
+
+  it('signIn via device code persists tokens, broadcasts the user code, and skips loopback', async () => {
+    const { shell } = await import('electron')
+    h.deviceClientMock.requestDeviceCode.mockResolvedValue(DEVICE_AUTH)
+    h.deviceClientMock.pollToken.mockResolvedValue({ access_token: 'at', refresh_token: 'rt', expires_in: 3600 })
+
+    const account = await service.signIn('grok', 'sign-in-request')
+
+    expect(account).toEqual({ accountId: null })
+    expect(h.providerStore.get('grok')?.authConfig).toMatchObject({ accessToken: 'at' })
+    expect(h.providerStore.get('grok')?.isEnabled).toBe(true)
+    expect(h.ipcApiServiceMock.broadcast).toHaveBeenCalledWith('oauth.sign_in.device_code', {
+      providerId: 'grok',
+      userCode: 'ABCD-EFGH',
+      verificationUri: 'https://auth.x.ai/device?user_code=ABCD-EFGH'
+    })
+    expect(shell.openExternal).toHaveBeenCalledWith('https://auth.x.ai/device?user_code=ABCD-EFGH')
+    expect(h.transportMock.tryAcquire).not.toHaveBeenCalled()
+    expect(h.transportMock.waitForAuthorizationCode).not.toHaveBeenCalled()
+    expect(h.transportMock.close).not.toHaveBeenCalled()
+  })
+
+  it('falls back to loopback PKCE when the device endpoint returns 404', async () => {
+    h.deviceClientMock.requestDeviceCode.mockRejectedValue(new DeviceFlowUnsupportedError())
+    h.clientMock.exchangeCode.mockResolvedValue({ access_token: 'at', refresh_token: 'rt', expires_in: 3600 })
+
+    await expect(service.signIn('grok', 'sign-in-request')).resolves.toEqual({ accountId: null })
+
+    expect(h.transportMock.tryAcquire).toHaveBeenCalledTimes(1)
+    expect(h.transportMock.waitForAuthorizationCode).toHaveBeenCalledTimes(1)
+    expect(h.clientMock.exchangeCode).toHaveBeenCalledWith('auth-code', 'cv')
+    expect(h.providerStore.get('grok')?.authConfig).toMatchObject({ accessToken: 'at' })
+    expect(h.transportMock.close).toHaveBeenCalled()
+    expect(h.ipcApiServiceMock.broadcast).not.toHaveBeenCalled()
+  })
+
+  it('cancels a device-code poll and allows an immediate retry', async () => {
+    let pollSignal: AbortSignal | undefined
+    h.deviceClientMock.requestDeviceCode.mockResolvedValue(DEVICE_AUTH)
+    h.deviceClientMock.pollToken.mockImplementation((_deviceCode: string, signal?: AbortSignal) => {
+      pollSignal = signal
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    })
+
+    const firstOutcome = service.signIn('grok', 'first-request').catch((error: unknown) => error)
+    await vi.waitFor(() => expect(h.deviceClientMock.pollToken).toHaveBeenCalledTimes(1))
+    expect(pollSignal).toBeInstanceOf(AbortSignal)
+
+    await service.cancelSignIn('grok', 'first-request')
+    expect(await firstOutcome).toBeInstanceOf(OAuthSignInCancelledError)
+    expect(h.transportMock.tryAcquire).not.toHaveBeenCalled()
+
+    h.deviceClientMock.pollToken.mockResolvedValue({ access_token: 'at', refresh_token: 'rt', expires_in: 3600 })
+    await expect(service.signIn('grok', 'retry-request')).resolves.toEqual({ accountId: null })
+    expect(h.deviceClientMock.requestDeviceCode).toHaveBeenCalledTimes(2)
+  })
+
+  it('rebroadcasts the device user code when a panel attaches during polling', async () => {
+    h.deviceClientMock.requestDeviceCode.mockResolvedValue(DEVICE_AUTH)
+    h.deviceClientMock.pollToken.mockImplementation((_deviceCode: string, signal?: AbortSignal) => {
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    })
+
+    const signInOutcome = service.signIn('grok', 'sign-in-request').catch((error: unknown) => error)
+    await vi.waitFor(() => expect(h.ipcApiServiceMock.broadcast).toHaveBeenCalledTimes(1))
+
+    const attached = service.joinActiveSignIn('grok', 'attach-request')
+    expect(h.ipcApiServiceMock.broadcast).toHaveBeenCalledTimes(2)
+    expect(h.ipcApiServiceMock.broadcast).toHaveBeenLastCalledWith('oauth.sign_in.device_code', {
+      providerId: 'grok',
+      userCode: 'ABCD-EFGH',
+      verificationUri: 'https://auth.x.ai/device?user_code=ABCD-EFGH'
+    })
+
+    await service.cancelSignIn('grok', 'attach-request')
+    await expect(signInOutcome).resolves.toBeInstanceOf(OAuthSignInCancelledError)
+    await expect(attached).rejects.toBeInstanceOf(OAuthSignInCancelledError)
   })
 })
